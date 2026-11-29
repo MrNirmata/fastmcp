@@ -1,6 +1,8 @@
 import base64
+import gc
 import os
-from typing import Annotated, Any, cast
+import weakref
+from typing import Annotated, Any, Literal, cast
 
 import pytest
 from mcp_types import BlobResourceContents, TextResourceContents
@@ -838,3 +840,30 @@ class TestAnnotationStringDescriptions:
 
         validated = adapter.validate_python({})
         assert validated == 5
+
+
+class TestTypeAdapterCacheKeys:
+    """Typing aliases stay cached. A user function does not."""
+
+    def test_typing_aliases_reuse_the_cached_adapter(self):
+        list_adapter = get_cached_typeadapter(list[int])
+        assert get_cached_typeadapter(list[int]) is list_adapter
+        assert get_cached_typeadapter(dict[str, int]) is get_cached_typeadapter(
+            dict[str, int]
+        )
+        assert get_cached_typeadapter(Literal["a", "b"]) is get_cached_typeadapter(
+            Literal["a", "b"]
+        )
+        annotated = Annotated[int, ...]
+        annotated_adapter = get_cached_typeadapter(annotated)
+        assert get_cached_typeadapter(Annotated[int, ...]) is annotated_adapter
+
+    def test_plain_function_is_not_cached(self):
+        def fn(value: int) -> int:
+            return value
+
+        ref = weakref.ref(fn)
+        get_cached_typeadapter(fn)
+        del fn
+        gc.collect()
+        assert ref() is None

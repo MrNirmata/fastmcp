@@ -274,6 +274,41 @@ def _call_shape_probe(fn: Callable[..., Any]) -> Callable[..., dict[str, Any]]:
     return probe
 
 
+class _Prepared:
+    """Call state shared by metadata copies of one component.
+
+    ``model_copy`` shallow-copies private attributes, so a namespaced lookup
+    and the component the provider keeps are this same object. Filling it on
+    the copy warms the original. A copy whose function differs is given its
+    own slot and does not write here.
+    """
+
+    __slots__ = ("adapter", "call", "fn", "wrapped")
+
+    def __init__(self) -> None:
+        self.fn: Any = None
+        self.call: tuple[Any, bool] | None = None
+        self.adapter: Any = None
+        self.wrapped: Any = None
+
+
+def bind_prepared(owner: Any) -> _Prepared:
+    """Return the prepared slot for ``owner.fn``.
+
+    The slot records its function the first time it is used. A later copy
+    whose function is a different object does not reuse or overwrite it.
+    """
+    prepared: _Prepared = owner._prepared
+    fn = owner.fn
+    if prepared.fn is None or prepared.fn is fn:
+        prepared.fn = fn
+        return prepared
+    prepared = _Prepared()
+    prepared.fn = fn
+    owner._prepared = prepared
+    return prepared
+
+
 class FunctionTool(Tool):
     fn: SkipJsonSchema[Callable[..., Any]]
     run_in_thread: Annotated[
@@ -292,10 +327,13 @@ class FunctionTool(Tool):
         ),
     ] = True
 
-    # Built once per tool. A process-wide cache keyed on ``fn`` would keep the
-    # function, and any server its closure holds, alive for the process lifetime.
-    _prepared_call: tuple[TypeAdapter[Any], bool] | None = PrivateAttr(default=None)
-    _argument_adapter: TypeAdapter[Any] | None = PrivateAttr(default=None)
+    # Shared with metadata copies. A process-wide cache keyed on ``fn`` would
+    # keep the function, and any server its closure holds, alive forever.
+    _prepared: _Prepared = PrivateAttr(default_factory=_Prepared)
+
+    def model_post_init(self, __context: Any) -> None:
+        # Claim the slot for this function before any metadata copy can.
+        bind_prepared(self)
 
     def _prepare_call(self) -> tuple[TypeAdapter[Any], bool]:
         """Return the call wrapper's adapter and whether the wrapper is async.
@@ -305,9 +343,9 @@ class FunctionTool(Tool):
         teardown. Body ``ValidationError``s are tagged so they stay distinct
         from argument-validation errors (see #4128).
         """
-        prepared = self._prepared_call
-        if prepared is not None:
-            return prepared
+        slot = bind_prepared(self)
+        if slot.call is not None:
+            return slot.call
 
         from fastmcp.server.dependencies import without_injected_parameters
 
@@ -318,31 +356,29 @@ class FunctionTool(Tool):
         # Tag pydantic errors raised by the body so they can be distinguished
         # from argument-validation errors, which pydantic raises first.
         exec_fn = _wrap_body_errors(wrapper_fn)
-        prepared = (
+        slot.call = (
             get_cached_typeadapter(exec_fn),
             is_coroutine_function(wrapper_fn),
         )
-        self._prepared_call = prepared
-        return prepared
+        return slot.call
 
     def argument_adapter(self) -> TypeAdapter[Any]:
         """Validate a call into bound arguments without running the tool.
 
         Task submission uses this so a bad call fails before any task state
-        exists. The adapter stays on the tool.
+        exists. The adapter stays on the tool, including on a metadata copy.
         """
-        adapter = self._argument_adapter
-        if adapter is not None:
-            return adapter
+        slot = bind_prepared(self)
+        if slot.adapter is not None:
+            return slot.adapter
 
         from fastmcp.server.dependencies import without_injected_parameters
 
         wrapper_fn = without_injected_parameters(
             self.fn, run_in_thread=self.run_in_thread
         )
-        adapter = get_cached_typeadapter(_call_shape_probe(wrapper_fn))
-        self._argument_adapter = adapter
-        return adapter
+        slot.adapter = get_cached_typeadapter(_call_shape_probe(wrapper_fn))
+        return slot.adapter
 
     @classmethod
     def from_function(

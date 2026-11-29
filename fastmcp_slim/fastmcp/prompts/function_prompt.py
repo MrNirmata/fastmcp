@@ -22,12 +22,13 @@ from typing import (
 
 import pydantic_core
 from mcp_types import Icon
-from pydantic import PrivateAttr, TypeAdapter
+from pydantic import PrivateAttr
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import SkipJsonSchema
 
 from fastmcp.exceptions import PromptError, ValidationError
 from fastmcp.prompts.base import Prompt, PromptArgument, PromptResult
+from fastmcp.tools.function_tool import _Prepared, bind_prepared
 from fastmcp.utilities.async_utils import (
     call_sync_fn_in_threadpool,
     is_coroutine_function,
@@ -73,9 +74,12 @@ class FunctionPrompt(Prompt):
 
     fn: SkipJsonSchema[Callable[..., Any]]
 
-    # The argument adapter for ``fn``. Kept on the prompt so rendering does not
-    # pin ``fn`` in a process-wide cache.
-    _argument_adapter: TypeAdapter[Any] | None = PrivateAttr(default=None)
+    # Shared with metadata copies. Rendering must not pin ``fn`` in a
+    # process-wide cache, and a namespaced copy must not rebuild it.
+    _prepared: _Prepared = PrivateAttr(default_factory=_Prepared)
+
+    def model_post_init(self, __context: Any) -> None:
+        bind_prepared(self)
 
     @classmethod
     def from_function(
@@ -278,7 +282,7 @@ class FunctionPrompt(Prompt):
             meta=metadata.meta,
             auth=metadata.auth,
         )
-        prompt._argument_adapter = type_adapter
+        bind_prepared(prompt).adapter = type_adapter
         return prompt
 
     def _convert_string_arguments(self, kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -396,12 +400,13 @@ class FunctionPrompt(Prompt):
         kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
 
         # Use type adapter to validate arguments and handle Field() defaults.
-        # This matches the behavior of tools. The adapter is the one built with
-        # the prompt; rendering must not look it up in a process-wide cache.
-        type_adapter = self._argument_adapter
+        # This matches the behavior of tools. The adapter lives on the prompt
+        # and is shared with metadata copies.
+        slot = bind_prepared(self)
+        type_adapter = slot.adapter
         if type_adapter is None:
             type_adapter = get_cached_typeadapter(self.fn)
-            self._argument_adapter = type_adapter
+            slot.adapter = type_adapter
 
         # self.fn is wrapped by without_injected_parameters which handles
         # dependency resolution internally

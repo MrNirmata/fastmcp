@@ -23,7 +23,13 @@ from fastmcp.tools.base import (
     ToolResult,
 )
 from fastmcp.tools.function_parsing import ParsedFunction, _strip_input_required
-from fastmcp.tools.function_tool import FunctionTool, _ToolBodyError, _wrap_body_errors
+from fastmcp.tools.function_tool import (
+    FunctionTool,
+    _Prepared,
+    _ToolBodyError,
+    _wrap_body_errors,
+    bind_prepared,
+)
 from fastmcp.utilities.async_utils import (
     call_sync_fn_in_threadpool,
     is_coroutine_function,
@@ -426,21 +432,22 @@ class TransformedTool(Tool):
     ]  # Always present, handles arg transformation
     transform_args: dict[str, ArgTransform]
 
-    # The dependency-free wrapper around ``fn``. Kept on the tool so calling it
-    # does not pin ``fn`` in a process-wide cache.
-    _prepared_fn: Callable[..., Any] | None = PrivateAttr(default=None)
+    # Shared with metadata copies so a namespaced call warms the parent tool.
+    _prepared: _Prepared = PrivateAttr(default_factory=_Prepared)
+
+    def model_post_init(self, __context: Any) -> None:
+        bind_prepared(self)
 
     def _prepare_fn(self) -> Callable[..., Any]:
-        prepared = self._prepared_fn
-        if prepared is not None:
-            return prepared
+        slot = bind_prepared(self)
+        if slot.wrapped is not None:
+            return slot.wrapped
 
         from fastmcp.server.dependencies import without_injected_parameters
 
         body_fn = _wrap_body_errors(self.fn, materialize_generators=True)
-        prepared = without_injected_parameters(body_fn)
-        self._prepared_fn = prepared
-        return prepared
+        slot.wrapped = without_injected_parameters(body_fn)
+        return slot.wrapped
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         """Run the tool with context set for forward() functions.

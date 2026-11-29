@@ -5,7 +5,7 @@ import inspect
 import mimetypes
 import os
 from collections.abc import Callable
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from types import EllipsisType, UnionType
 from typing import (
@@ -57,13 +57,39 @@ def get_function_type_hints(fn: Callable[..., Any]) -> dict[str, Any]:
 def get_cached_typeadapter(cls: Any) -> TypeAdapter[Any]:
     """Return a TypeAdapter for ``cls``.
 
-    Types are cached. User callables are built fresh: a process-wide cache
-    keyed on the callable would keep it, and anything it closes over, alive
-    for the process lifetime.
+    Types, including aliases such as ``list[int]`` and ``Annotated[int, ...]``,
+    are cached. User functions are built fresh: a process-wide cache keyed on
+    the callable would keep it, and anything it closes over, alive for the
+    process lifetime.
     """
-    if isinstance(cls, type) or not callable(cls):
-        return _cached_typeadapter(cls)
-    return _build_typeadapter(cls)
+    if _is_user_callable(cls):
+        return _build_typeadapter(cls)
+    return _cached_typeadapter(cls)
+
+
+def _is_user_callable(cls: Any) -> bool:
+    """True for a user routine or callable instance, not a typing alias.
+
+    ``list[int]``, ``dict[str, int]``, ``Literal[...]`` and ``Annotated[...]``
+    are callable but are not routines. They stay in the type cache.
+    """
+    if isinstance(cls, type):
+        return False
+    if (
+        inspect.isfunction(cls)
+        or inspect.ismethod(cls)
+        or inspect.isbuiltin(cls)
+        or isinstance(cls, partial)
+    ):
+        return True
+    # Typing aliases and NewType. A callable class instance has no origin and
+    # does not live in the typing module.
+    if get_origin(cls) is not None:
+        return False
+    module = getattr(type(cls), "__module__", "")
+    if module == "typing" or module.startswith("typing."):
+        return False
+    return callable(cls)
 
 
 @lru_cache(maxsize=5000)
