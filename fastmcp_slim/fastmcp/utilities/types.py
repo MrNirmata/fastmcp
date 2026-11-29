@@ -57,92 +57,94 @@ def get_function_type_hints(fn: Callable[..., Any]) -> dict[str, Any]:
 def get_cached_typeadapter(cls: Any) -> TypeAdapter[Any]:
     """Return a TypeAdapter for ``cls``.
 
-    TypeAdapters are heavy, so adapters for types are cached and reused.
-    Adapters for user callables are built on each call and not cached here: a
-    process-wide cache keyed on the callable would keep that callable, and
-    anything its closure holds, alive for the process lifetime. Callers that
-    reuse a callable's adapter keep it on the component that owns the callable.
+    Types are cached. User callables are built fresh: a process-wide cache
+    keyed on the callable would keep it, and anything it closes over, alive
+    for the process lifetime.
     """
-    if _is_user_callable(cls):
-        return _typeadapter_for_callable(cls)
-    return _cached_typeadapter(cls)
-
-
-def _is_user_callable(cls: Any) -> bool:
-    """True when caching ``cls`` would pin a user callable rather than a type."""
-    return not isinstance(cls, type) and callable(cls)
+    if isinstance(cls, type) or not callable(cls):
+        return _cached_typeadapter(cls)
+    return _build_typeadapter(cls)
 
 
 @lru_cache(maxsize=5000)
 def _cached_typeadapter(cls: Any) -> TypeAdapter[Any]:
-    return TypeAdapter(cls)
+    return _build_typeadapter(cls)
 
 
-def _typeadapter_for_callable(cls: Any) -> TypeAdapter[Any]:
-    """Build a TypeAdapter for a user function or method.
-
-    Resolves forward references and turns ``Annotated[Type, "string"]`` into
-    ``Annotated[Type, Field(description="string")]`` before Pydantic sees it.
+def _build_typeadapter(cls: T) -> TypeAdapter[T]:
     """
-    if (inspect.isfunction(cls) or inspect.ismethod(cls)) and getattr(
-        cls, "__annotations__", None
-    ):
-        try:
-            resolved_hints = get_function_type_hints(cls)
-        except Exception:
-            resolved_hints = cls.__annotations__
+    TypeAdapters are heavy objects, and in an application context we'd typically
+    create them once in a global scope and reuse them as often as possible.
+    However, this isn't feasible for user-generated functions. Instead, we use a
+    cache to minimize the cost of creating them as much as possible.
+    """
+    # For functions, process annotations to handle forward references and convert
+    # Annotated[Type, "string"] to Annotated[Type, Field(description="string")]
+    if inspect.isfunction(cls) or inspect.ismethod(cls):
+        if hasattr(cls, "__annotations__") and cls.__annotations__:
+            try:
+                # Resolve forward references first
+                resolved_hints = get_function_type_hints(cls)
+            except Exception:
+                # If forward reference resolution fails, use original annotations
+                resolved_hints = cls.__annotations__
 
-        processed_hints = {}
-        for name, annotation in resolved_hints.items():
-            # Annotated[Type, "string"] -> Annotated[Type, Field(description="string")]
-            if (
-                get_origin(annotation) is Annotated
-                and len(get_args(annotation)) == 2
-                and isinstance(get_args(annotation)[1], str)
-            ):
-                base_type, description = get_args(annotation)
-                processed_hints[name] = Annotated[
-                    base_type, Field(description=description)
-                ]
-            else:
-                processed_hints[name] = annotation
+            # Process annotations to convert string descriptions to Fields
+            processed_hints = {}
 
-        if processed_hints != cls.__annotations__:
-            import types
+            for name, annotation in resolved_hints.items():
+                # Check if this is Annotated[Type, "string"] and convert to Annotated[Type, Field(description="string")]
+                if (
+                    get_origin(annotation) is Annotated
+                    and len(get_args(annotation)) == 2
+                    and isinstance(get_args(annotation)[1], str)
+                ):
+                    base_type, description = get_args(annotation)
+                    processed_hints[name] = Annotated[
+                        base_type, Field(description=description)
+                    ]
+                else:
+                    processed_hints[name] = annotation
 
-            if inspect.ismethod(cls):
-                actual_func = cls.__func__
-                code = actual_func.__code__
-                globals_dict = actual_func.__globals__
-                name = actual_func.__name__
-                defaults = actual_func.__defaults__
-                kwdefaults = actual_func.__kwdefaults__
-                closure = actual_func.__closure__
-            else:
-                code = cls.__code__
-                globals_dict = cls.__globals__
-                name = cls.__name__
-                defaults = cls.__defaults__
-                kwdefaults = cls.__kwdefaults__
-                closure = cls.__closure__
+            # Create new function if annotations changed
+            if processed_hints != cls.__annotations__:
+                import types
 
-            new_func = types.FunctionType(
-                code,
-                globals_dict,
-                name,
-                defaults,
-                closure,
-            )
-            new_func.__dict__.update(cls.__dict__)
-            new_func.__module__ = cls.__module__
-            new_func.__qualname__ = getattr(cls, "__qualname__", cls.__name__)
-            new_func.__annotations__ = processed_hints
-            new_func.__kwdefaults__ = kwdefaults
+                # Handle both functions and methods
+                if inspect.ismethod(cls):
+                    actual_func = cls.__func__
+                    code = actual_func.__code__  # ty: ignore[missing-attribute]
+                    globals_dict = actual_func.__globals__  # ty: ignore[missing-attribute]
+                    name = actual_func.__name__  # ty: ignore[missing-attribute]
+                    defaults = actual_func.__defaults__  # ty: ignore[missing-attribute]
+                    kwdefaults = actual_func.__kwdefaults__  # ty: ignore[missing-attribute]
+                    closure = actual_func.__closure__  # ty: ignore[missing-attribute]
+                else:
+                    code = cls.__code__
+                    globals_dict = cls.__globals__
+                    name = cls.__name__
+                    defaults = cls.__defaults__
+                    kwdefaults = cls.__kwdefaults__
+                    closure = cls.__closure__
 
-            if inspect.ismethod(cls):
-                new_method = types.MethodType(new_func, cls.__self__)
-                return TypeAdapter(new_method)  # ty:ignore[invalid-type-form]
-            return TypeAdapter(new_func)  # ty:ignore[invalid-type-form]
+                new_func = types.FunctionType(
+                    code,
+                    globals_dict,
+                    name,
+                    defaults,
+                    closure,
+                )
+                new_func.__dict__.update(cls.__dict__)
+                new_func.__module__ = cls.__module__
+                new_func.__qualname__ = getattr(cls, "__qualname__", cls.__name__)
+                new_func.__annotations__ = processed_hints
+                new_func.__kwdefaults__ = kwdefaults
+
+                if inspect.ismethod(cls):
+                    new_method = types.MethodType(new_func, cls.__self__)
+                    return TypeAdapter(new_method)  # ty:ignore[invalid-type-form]
+                else:
+                    return TypeAdapter(new_func)  # ty:ignore[invalid-type-form]
 
     return TypeAdapter(cls)
 
